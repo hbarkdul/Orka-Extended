@@ -1,0 +1,75 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # GitHub-hosted: safe for every event, including pull requests from forks.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+      - name: installer syntax
+        run: bash -n install.sh
+
+  # Self-hosted macOS runner: native tests + the real darwin builds.
+  # Never runs for pull requests (this repo is public; fork PRs must not get
+  # code execution on the Mac).
+  build-macos:
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: [self-hosted, macOS]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test natively on macOS
+        run: go test -count=1 ./...
+      - name: Build
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          for arch in arm64 amd64; do
+            GOOS=darwin GOARCH=$arch CGO_ENABLED=0 go build -trimpath \
+              -ldflags "-s -w -X main.version=${VERSION}" -o "dist/orkaee-darwin-${arch}" .
+          done
+          (cd dist && shasum -a 256 orkaee-darwin-* > SHA256SUMS && cat SHA256SUMS)
+      - name: Smoke test the native binary
+        run: |
+          arch=$(uname -m); [ "$arch" = x86_64 ] && arch=amd64
+          dist/orkaee-darwin-${arch} ee version | head -1
+          dist/orkaee-darwin-${arch} override list >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: orkaee-darwin
+          path: dist/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: orkaee-darwin
+          path: dist
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
