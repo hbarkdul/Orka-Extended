@@ -26,6 +26,14 @@ type Image struct {
 	Ref      string    `json:"ref"` // host/project/repo:tag, the thing orka3 wants for --image
 }
 
+// Key is "project/repo" (Harbor) or just the repository name (ECR has no projects).
+func (i Image) Key() string {
+	if i.Project == "" {
+		return i.Repo
+	}
+	return i.Project + "/" + i.Repo
+}
+
 // ShortName is "repo:tag" with no registry host or project.
 func (i Image) ShortName() string { return i.Repo + ":" + i.Tag }
 

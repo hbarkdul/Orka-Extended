@@ -22,15 +22,91 @@ func catalogPath(base string) string {
 	return filepath.Join(cacheDir(), "catalog-"+r.Replace(hostOf(base))+".json")
 }
 
-// loadCatalog returns the image catalog, using the on-disk cache unless it is
-// older than the TTL or refresh is set.
-func loadCatalog(ctx context.Context, cfg *Config, ns string, refresh bool) ([]Image, *Harbor, error) {
-	h, err := resolveHarbor(ctx, cfg, ns)
-	if err != nil {
-		return nil, nil, err
+// cachedList serves a registry listing from the on-disk cache unless it is older
+// than ttl (or refresh is set), otherwise calls fetch and stores the result.
+func cachedList(base string, ttl time.Duration, refresh bool, fetch func() ([]Image, error)) ([]Image, error) {
+	p := catalogPath(base)
+	if !refresh {
+		if b, err := os.ReadFile(p); err == nil {
+			var c catalogFile
+			if json.Unmarshal(b, &c) == nil && c.Base == base && time.Since(c.Fetched) < ttl {
+				debugf("catalog cache hit for %s (%d images)", base, len(c.Images))
+				return c.Images, nil
+			}
+		}
 	}
-	imgs, err := loadCatalogFromOpt(ctx, cfg, h, refresh)
-	return imgs, h, err
+	imgs, err := fetch()
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err == nil {
+		b, _ := json.Marshal(catalogFile{Base: base, Fetched: time.Now(), Images: imgs})
+		_ = os.WriteFile(p, b, 0o600)
+	}
+	return imgs, nil
+}
+
+func ecrConfigured(cfg *Config) bool {
+	return cfg.ECR != nil && cfg.ECR.Account != "" && cfg.ECR.Region != ""
+}
+
+func harborConfigured(cfg *Config) bool {
+	return os.Getenv("ORKAEE_HARBOR_URL") != "" || cfg.Harbor.URL != ""
+}
+
+// activeSources decides which registries to query. ECR-only customers never
+// touch Harbor (and are never nagged to set it up); with both configured the
+// catalogs are merged. ORKAEE_SOURCE=harbor|ecr forces one.
+func activeSources(cfg *Config) (harbor, ecr bool) {
+	switch os.Getenv("ORKAEE_SOURCE") {
+	case "harbor":
+		return true, false
+	case "ecr":
+		return false, ecrConfigured(cfg)
+	}
+	ecr = ecrConfigured(cfg)
+	harbor = !ecr || harborConfigured(cfg)
+	return
+}
+
+// loadCatalog returns the merged image catalog (newest first) and a label naming
+// the registries it came from. If one of two sources fails the other still
+// answers, with a warning.
+func loadCatalog(ctx context.Context, cfg *Config, ns string, refresh bool) ([]Image, string, error) {
+	useHarbor, useECR := activeSources(cfg)
+	var all []Image
+	var labels []string
+	var errs []error
+	if useHarbor {
+		h, err := resolveHarbor(ctx, cfg, ns)
+		if err == nil {
+			var imgs []Image
+			if imgs, err = loadCatalogFromOpt(ctx, cfg, h, refresh); err == nil {
+				all = append(all, imgs...)
+				labels = append(labels, h.Host())
+			}
+		}
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if useECR {
+		imgs, err := loadECRCatalog(ctx, cfg, refresh)
+		if err == nil {
+			all = append(all, imgs...)
+			labels = append(labels, cfg.ECR.Host())
+		} else {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) > 0 && len(labels) == 0 {
+		return nil, "", errs[0]
+	}
+	for _, e := range errs {
+		fmt.Fprintf(os.Stderr, "orkaee: warning: %s\n", firstLine(e.Error()))
+	}
+	sort.SliceStable(all, func(i, j int) bool { return all[i].PushTime.After(all[j].PushTime) })
+	return all, strings.Join(labels, ", "), nil
 }
 
 func loadCatalogFrom(ctx context.Context, cfg *Config, h *Harbor) ([]Image, error) {
@@ -38,25 +114,9 @@ func loadCatalogFrom(ctx context.Context, cfg *Config, h *Harbor) ([]Image, erro
 }
 
 func loadCatalogFromOpt(ctx context.Context, cfg *Config, h *Harbor, refresh bool) ([]Image, error) {
-	p := catalogPath(h.Base)
-	if !refresh {
-		if b, err := os.ReadFile(p); err == nil {
-			var c catalogFile
-			if json.Unmarshal(b, &c) == nil && c.Base == h.Base && time.Since(c.Fetched) < cfg.Harbor.TTL() {
-				debugf("catalog cache hit (%d images)", len(c.Images))
-				return c.Images, nil
-			}
-		}
-	}
-	imgs, err := h.ListImages(ctx, cfg.Harbor.Projects)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err == nil {
-		b, _ := json.Marshal(catalogFile{Base: h.Base, Fetched: time.Now(), Images: imgs})
-		_ = os.WriteFile(p, b, 0o600)
-	}
-	return imgs, nil
+	return cachedList(h.Base, cfg.Harbor.TTL(), refresh, func() ([]Image, error) {
+		return h.ListImages(ctx, cfg.Harbor.Projects)
+	})
 }
 
 // looksLikeFullRef: "host.tld/…", "host:port/…" or "localhost/…" — already a
@@ -98,7 +158,7 @@ func resolveShortName(imgs []Image, input string) (*Image, error) {
 	// Rank 0: project/repo exact. Rank 1: repo exact. Rank 2: last path segment.
 	tiers := [3]map[string][]Image{{}, {}, {}}
 	for _, im := range imgs {
-		key := im.Project + "/" + im.Repo
+		key := im.Key()
 		switch {
 		case key == name:
 			tiers[0][key] = append(tiers[0][key], im)

@@ -37,12 +37,12 @@ func cmdEE(cfg *Config, args []string) int {
 	case "refresh":
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		imgs, h, err := loadCatalog(ctx, cfg, "", true)
+		imgs, label, err := loadCatalog(ctx, cfg, "", true)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "orkaee:", err)
 			return 1
 		}
-		fmt.Printf("cached %d images from %s\n", len(imgs), h.Host())
+		fmt.Printf("cached %d images from %s\n", len(imgs), label)
 		return 0
 	}
 	fmt.Fprint(os.Stderr, eeHelp)
@@ -142,14 +142,30 @@ func cmdDoctor(cfg *Config) int {
 	check("backend", nil, fmt.Sprintf("%s %s (%s)", b.Name, b.Version(), b.Path))
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	h, err := resolveHarbor(ctx, cfg, "")
-	if err != nil {
-		check("harbor url + creds", err, "")
-		return 1
+	useHarbor, useECR := activeSources(cfg)
+	if useHarbor {
+		h, err := resolveHarbor(ctx, cfg, "")
+		if err != nil {
+			check("harbor url + creds", err, "")
+			return 1
+		}
+		check("harbor url + creds", nil, fmt.Sprintf("%s as %q", h.Base, h.User))
+		imgs, err := h.ListImages(ctx, cfg.Harbor.Projects)
+		check("harbor catalog", err, fmt.Sprintf("%d tagged images", len(imgs)))
 	}
-	check("harbor url + creds", nil, fmt.Sprintf("%s as %q", h.Base, h.User))
-	imgs, err := h.ListImages(ctx, cfg.Harbor.Projects)
-	check("harbor catalog", err, fmt.Sprintf("%d tagged images", len(imgs)))
+	if useECR {
+		eimgs, err := ecrListImages(ctx, cfg.ECR)
+		check("ecr catalog", err, fmt.Sprintf("%s: %d tagged images", cfg.ECR.Host(), len(eimgs)))
+		st := loadECRState(cfg.ECR.Host())
+		switch {
+		case st.LastRefresh.IsZero():
+			check("ecr credential in Orka", fmt.Errorf("never pushed from this Mac: run `orkaee aws login`"), "")
+		case time.Now().After(st.Expires):
+			check("ecr credential in Orka", fmt.Errorf("expired %s ago: run `orkaee aws login`", time.Since(st.Expires).Round(time.Minute)), "")
+		default:
+			check("ecr credential in Orka", nil, fmt.Sprintf("valid for another %s", time.Until(st.Expires).Round(time.Minute)))
+		}
+	}
 	if !ok {
 		return 1
 	}
@@ -162,6 +178,7 @@ const eeHelp = `orkaee — Orka "extended edition": orka / orka3 plus overrides
   orkaee override ...                       add/list/remove overrides (see: orkaee override --help)
   orkaee ee setup                           first-run wizard: cache your Harbor login (Keychain)
   orkaee ee logout                          forget cached Harbor credentials
+  orkaee aws ...                            use Amazon ECR as the registry (see: orkaee aws --help)
   orkaee ee config [view|set K V]           settings (backend, harbor.url, harbor.username, ...)
   orkaee ee doctor                          check CLI backend, Harbor URL, credentials, catalog
   orkaee ee refresh                         rebuild the Harbor image cache

@@ -51,7 +51,7 @@ func overrideImageList(rc *runCtx, args []string) (bool, []string, error) {
 	filters := positional(args) // names / substrings to filter on
 
 	forcePrompt = true // explicit Harbor command: always offer setup if creds are missing
-	imgs, h, err := loadCatalog(rc.ctx, rc.cfg, rc.ns, refresh)
+	imgs, label, err := loadCatalog(rc.ctx, rc.cfg, rc.ns, refresh)
 	if err != nil {
 		return false, nil, fmt.Errorf("%w\n(use `orkaee image list --local` for the cluster's local images)", err)
 	}
@@ -72,7 +72,7 @@ func overrideImageList(rc *runCtx, args []string) (bool, []string, error) {
 		fmt.Fprintln(rc.out, string(b))
 	default:
 		if len(rows) == 0 {
-			fmt.Fprintf(rc.err, "no images found in %s\n", h.Host())
+			fmt.Fprintf(rc.err, "no images found in %s\n", label)
 		} else {
 			printImageTable(rc.out, rows, output == "wide")
 			fmt.Fprintf(rc.err, "\nDeploy with: orka3 vm deploy -i <IMAGE>   (e.g. -i %s)\n", rows[0].ShortName())
@@ -132,6 +132,9 @@ func overrideImageFlag(rc *runCtx, args []string) (bool, []string, error) {
 		return false, args, nil
 	}
 	val, idx, joined, ok := flagValue(args, "-i", "--image")
+	if ok && looksLikeFullRef(val) {
+		ensureECRFresh(rc, val) // a pasted ECR reference gets the same token care
+	}
 	if !ok || val == "" || looksLikeFullRef(val) {
 		return false, args, nil
 	}
@@ -150,6 +153,7 @@ func overrideImageFlag(rc *runCtx, args []string) (bool, []string, error) {
 		return false, args, nil
 	}
 	fmt.Fprintf(rc.err, "orkaee: %s -> %s\n", val, im.Ref)
+	ensureECRFresh(rc, im.Ref)
 	return false, replaceFlagValue(args, idx, joined, im.Ref), nil
 }
 
@@ -170,7 +174,7 @@ func positional(args []string) []string {
 }
 
 func matchesAny(im Image, filters []string) bool {
-	hay := strings.ToLower(im.Project + "/" + im.Repo + ":" + im.Tag)
+	hay := strings.ToLower(im.Key() + ":" + im.Tag)
 	for _, f := range filters {
 		if strings.Contains(hay, strings.ToLower(f)) {
 			return true

@@ -3,7 +3,7 @@
 **`orkaee` — Orka, extended edition.** A drop-in wrapper around the Orka CLI (`orka` 4.0+ or `orka3` 3.x)
 that lets you override any command, and ships with two overrides that make day-to-day image work painless:
 
-- **`image list` shows what's in Harbor**, not just the cluster's local images — with short, deployable names.
+- **`image list` shows what's in Harbor (or Amazon ECR)**, not just the cluster's local images — with short, deployable names.
 - **`vm deploy -i tahoe-golden-image`** just works. No more `harbor.orkv10000036.app/library/tahoe-golden-image:latest`.
 
 Everything else passes straight through to the real CLI (same TTY, signals and exit code), so you can alias it
@@ -90,6 +90,49 @@ echo "$HARBOR_SECRET" | orkaee ee setup --url https://harbor.example.app --usern
 
 `orkx ee logout` forgets the cached credentials. `orkx ee doctor` checks the CLI backend, URL, credentials and catalog.
 
+## Using Amazon ECR instead of Harbor
+
+For customers who deploy straight from ECR. `orkaee` uses the `aws` CLI for everything, so SSO, profiles and
+assumed roles work as usual and **no AWS secrets are stored**.
+
+```console
+$ orkx aws config
+  AWS profiles on this Mac: default, work
+  AWS profile (blank = default credential chain) [work]:
+  AWS region [us-east-1]:
+  AWS account ID that owns the ECR registry [123456789012]:
+  ✓ Signed in to 123456789012.dkr.ecr.us-east-1.amazonaws.com (14 repositories)
+  Repositories to include (comma-separated names or prefixes like orka/*; blank = all): orka/*
+  Orka namespace(s) that need the registry credential [orka-default]:
+  ✓ Saved ECR settings to ~/.config/orkaee/config.json
+  ✓ Registry credential for 123456789012.dkr.ecr.us-east-1.amazonaws.com added to Orka (orka-default), good for 12 hours
+  ✓ Found 9 tagged images
+  Refresh it automatically every 6 hours (launchd)? [Y/n]:
+  ✓ Scheduled: every 6h0m0s
+```
+
+After that, the same commands work against ECR: `orkx image list`, `orkx vm deploy -i tahoe` (shortname →
+`123456789012.dkr.ecr.us-east-1.amazonaws.com/orka/tahoe:latest`). If Harbor is also configured, both catalogs are merged.
+
+**Keeping the credential alive.** ECR registry passwords expire after **12 hours**. Three layers keep Orka's
+registry credential current (it is replaced with `regcred add --replace`; the token goes over stdin, never argv):
+
+1. **Scheduled** — a launchd job runs `orkx aws login --quiet` every 6 hours (`orkx aws schedule install|uninstall|status`,
+   `--every 4h` to change; 11h is the maximum). Output goes to `~/Library/Logs/orkaee-ecr-refresh.log`.
+2. **Just-in-time** — `vm deploy` / `vm-config create` with an ECR image refreshes first if the credential is older than
+   8 hours (`ecr.refresh_after`), so a deploy never trips over a lapsed token. Disable with `ORKAEE_NO_AUTOREFRESH=1`.
+3. **On demand** — `orkx aws login`; `orkx aws status` shows the credential's age and expiry; `orkx ee doctor` checks it too.
+
+Things to know:
+
+- `regcred add` is an Orka **admin** operation, so the Mac running this needs an admin Orka login (or service account)
+  that stays valid, and AWS credentials that outlive the job. An **SSO session that lapses** will make the scheduled run
+  fail (it exits non-zero and logs why) until you `aws sso login`; for fully unattended use, prefer an IAM user or role profile.
+- The credential is pushed to every namespace you listed during `aws config`.
+- Image listing uses `aws ecr describe-images`, so ECR rows show size and push time but not architecture.
+- Non-interactive: `orkx aws config --region us-east-1 --account 123456789012 --repos 'orka/*' --namespace orka-default,orka-test --yes`
+  (`--no-orka`, `--no-schedule`, `--profile NAME` also available).
+
 ## Everyday use
 
 ```bash
@@ -140,8 +183,9 @@ Each candidate is probed with `version`; results are cached. Force one with `ORK
 
 ## Where credentials come from
 
-First match wins: `ORKAEE_HARBOR_USER`/`ORKAEE_HARBOR_PASSWORD` → macOS Keychain (`ee setup`) → config file →
+Harbor — first match wins: `ORKAEE_HARBOR_USER`/`ORKAEE_HARBOR_PASSWORD` → macOS Keychain (`ee setup`) → config file →
 the registry secret created by `regcred add`, read with `kubectl` → `~/.docker/config.json`.
+ECR — nothing is stored: tokens come from your `aws` CLI session each time.
 
 ## Reference
 
@@ -153,6 +197,8 @@ the registry secret created by `regcred add`, read with `kubectl` → `~/.docker
 | `ORKAEE_NO_PROMPT=1`                            | never offer first-run setup                     |
 | `ORKAEE_KEYCHAIN=off`                           | don't use the Keychain                          |
 | `ORKAEE_DEBUG=1`                                | explain what was chosen and why                 |
+| `ORKAEE_SOURCE=harbor\|ecr`                     | query only one registry when both are configured |
+| `ORKAEE_NO_AUTOREFRESH=1`                       | don't refresh the ECR credential before deploys |
 
 Files: `~/.config/orkaee/config.json` (0600), caches in `~/Library/Caches/orkaee`.
 

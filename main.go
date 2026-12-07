@@ -56,7 +56,13 @@ func run(args []string) int {
 		return runScript(cfg, key, script, args)
 	}
 
-	// 2. Built-in overrides.
+	// 2. The built-in `aws` command group (not an Orka command, so it never shadows one).
+	if len(path) > 0 && path[0] == "aws" {
+		cancel()
+		return cmdAWS(cfg, path, rest)
+	}
+
+	// 3. Built-in overrides.
 	for n := len(path); n >= 1; n-- {
 		key := strings.Join(path[:n], " ")
 		for _, b := range builtins {

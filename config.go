@@ -20,6 +20,9 @@ type Config struct {
 
 	Harbor HarborConfig `json:"harbor"`
 
+	// Amazon ECR as the image registry (customers deploying straight from ECR).
+	ECR *ECRConfig `json:"ecr,omitempty"`
+
 	// User-registered overrides: "image list" -> script path.
 	Overrides map[string]string `json:"overrides,omitempty"`
 

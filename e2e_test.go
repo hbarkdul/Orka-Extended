@@ -100,8 +100,8 @@ func setup(t *testing.T, harborURL string, fakes map[string]string) *env {
 		}
 		script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = version ]; then echo '%s'; exit 0; fi\n"+
 			"if [ \"$1\" = registrycredential ] && [ \"$2\" = list ]; then exit 0; fi\n"+
-			"if [ \"$1\" = registrycredential ] && [ \"$2\" = add ]; then cat > '%s/regcred.stdin'; echo \"$*\" > '%s/regcred.args'; echo 'registry credential added'; exit 0; fi\n"+
-			"echo \"FAKE-%s $*\"\n", verLine, dir, dir, strings.ToUpper(name))
+			"if [ \"$1\" = registrycredential ] && [ \"$2\" = add ]; then cat > '%s/regcred.stdin'; echo \"$*\" > '%s/regcred.args'; echo \"$*\" >> '%s/regcred.log'; echo 'registry credential added'; exit 0; fi\n"+
+			"echo \"FAKE-%s $*\"\n", verLine, dir, dir, dir, strings.ToUpper(name))
 		os.WriteFile(filepath.Join(bindir, name), []byte(script), 0o755)
 	}
 	return &env{bin: buildOnce(t), dir: dir, harbor: harborURL}
